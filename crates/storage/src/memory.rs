@@ -31,7 +31,11 @@ impl Engine for MemoryEngine {
     }
 
     fn scan<R: RangeBounds<Vec<u8>>>(&self, range: R) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        Ok(self.data.range(range).map(|(k, v)| (k.clone(), v.clone())).collect())
+        Ok(self
+            .data
+            .range(range)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
     }
 }
 
@@ -47,12 +51,12 @@ mod tests {
         e.set(b"a", b"1".to_vec())?;
         assert_eq!(e.get(b"a")?, Some(b"1".to_vec()));
 
-        e.set(b"a", b"2".to_vec())?;                     // overwrite
+        e.set(b"a", b"2".to_vec())?; // overwrite
         assert_eq!(e.get(b"a")?, Some(b"2".to_vec()));
 
         e.delete(b"a")?;
         assert_eq!(e.get(b"a")?, None);
-        e.delete(b"missing")?;                            // not an error
+        e.delete(b"missing")?; // not an error
         Ok(())
     }
 

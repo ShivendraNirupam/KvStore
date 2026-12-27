@@ -1,6 +1,27 @@
 [package]
 name = "server"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kvserver"
+path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
+proto.workspace = true
+storage.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+client.workspace = true
+
+[lints]
+workspace = true

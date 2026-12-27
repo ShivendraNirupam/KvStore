@@ -8,7 +8,21 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+storage = { path = "crates/storage" }
+proto = { path = "crates/proto" }
+client = { path = "crates/client" }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+prost = "0.14"
 thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

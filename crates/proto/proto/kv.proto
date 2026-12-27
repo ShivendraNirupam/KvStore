@@ -1,0 +1,32 @@
+syntax = "proto3";
+package kv.v1;
+
+service Kv {
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Set(SetRequest) returns (SetResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  rpc Scan(ScanRequest) returns (ScanResponse);
+}
+
+message GetRequest { bytes key = 1; }
+message GetResponse { optional bytes value = 1; }
+
+message SetRequest {
+    bytes key = 1;
+    bytes value = 2;
+}
+message SetResponse {}
+
+message DeleteRequest { bytes key = 1; }
+message DeleteResponse {}
+
+message ScanRequest {
+    bytes start = 1;
+    bytes end = 2;
+    uint32 limit = 3;
+}
+message KeyValue {
+    bytes key = 1;
+    bytes value = 2;
+}
+message ScanResponse { repeated KeyValue pairs = 1; }
