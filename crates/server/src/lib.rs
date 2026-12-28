@@ -8,6 +8,7 @@ use std::future::Future;
 use proto::v1::kv_server::KvServer;
 use storage::MemoryEngine;
 use tokio::net::TcpListener;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::TcpListenerStream;
 
 /// Serves the API on `listener` until `shutdown` finishes.
@@ -16,8 +17,16 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
     let store = store::spawn(MemoryEngine::new());
+
+    // Send small RPC frames right away instead of waiting to batch them (turns off Nagle).
+    let incoming = TcpListenerStream::new(listener).map(|conn| {
+        let conn = conn?;
+        conn.set_nodelay(true)?;
+        Ok::<_, std::io::Error>(conn)
+    });
+
     tonic::transport::Server::builder()
         .add_service(KvServer::new(service::KvService::new(store)))
-        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
+        .serve_with_incoming_shutdown(incoming, shutdown)
         .await
 }
