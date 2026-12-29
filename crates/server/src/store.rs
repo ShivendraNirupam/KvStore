@@ -1,4 +1,5 @@
 use std::ops::Bound;
+use std::thread;
 
 use ::storage::Engine;
 use tokio::sync::{mpsc, oneshot};
@@ -40,14 +41,23 @@ pub struct Store {
     tx: mpsc::Sender<Command>,
 }
 
+/// Starts the store on its own OS thread, which owns `engine` from now on.
+///
+/// Engine calls can block on disk (fsync takes milliseconds), so they must not run on
+/// tokio's worker threads, which would stall every other task scheduled there.
 pub fn spawn<E: Engine + Send + 'static>(engine: E) -> Store {
     let (tx, rx) = mpsc::channel(1024); // bounded: a full queue makes callers wait
-    tokio::spawn(run(engine, rx));
+    thread::Builder::new()
+        .name("store".into())
+        .spawn(move || run(engine, rx))
+        .expect("failed to start the store thread");
     Store { tx }
 }
 
-async fn run<E: Engine>(mut engine: E, mut rx: mpsc::Receiver<Command>) {
-    while let Some(cmd) = rx.recv().await {
+/// The thread's loop: takes commands one at a time, so no locks are needed.
+/// It ends when every `Store` handle has been dropped.
+fn run<E: Engine>(mut engine: E, mut rx: mpsc::Receiver<Command>) {
+    while let Some(cmd) = rx.blocking_recv() {
         match cmd {
             Command::Get { key, reply } => {
                 let _ = reply.send(engine.get(&key));

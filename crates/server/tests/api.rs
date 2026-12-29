@@ -1,11 +1,16 @@
 use client::Client;
+use storage::MemoryEngine;
 use tokio::net::TcpListener;
 
 /// Starts a server on a free port and connects a client to it.
 async fn start() -> Client {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(server::serve(listener, std::future::pending()));
+    tokio::spawn(server::serve(
+        listener,
+        MemoryEngine::new(),
+        std::future::pending(),
+    ));
     Client::connect(format!("http://{addr}")).await.unwrap()
 }
 

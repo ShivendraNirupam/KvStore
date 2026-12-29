@@ -12,6 +12,9 @@ storage = { path = "crates/storage" }
 proto = { path = "crates/proto" }
 client = { path = "crates/client" }
 
+crc32fast = "1"
+tempfile = "3"
+
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 prost = "0.14"
