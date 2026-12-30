@@ -84,6 +84,7 @@ pub struct Wal {
     sync: SyncPolicy,
     buf: Vec<u8>,
     poisoned: bool,
+    dirty: bool,
 }
 
 impl Wal {
@@ -135,38 +136,49 @@ impl Wal {
                 sync,
                 buf: Vec::new(),
                 poisoned: false,
+                dirty: false,
             },
             recovery,
         ))
     }
 
-    /// Appends one record. When this returns `Ok` under `SyncPolicy::Always`, it is on disk.
+    /// Append one Record. It is not durable until the next 'flush'.
     pub fn append(&mut self, record: Record<'_>) -> Result<()> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
 
         self.buf.clear();
-        self.buf.extend_from_slice(&[0; HEADER_LEN]); // header placeholder
+        self.buf.extend_from_slice(&[0; HEADER_LEN]);
         record.encode_into(&mut self.buf);
         let len = (self.buf.len() - HEADER_LEN) as u32;
         let crc = crc32fast::hash(&self.buf[HEADER_LEN..]);
         self.buf[0..4].copy_from_slice(&len.to_le_bytes());
         self.buf[4..8].copy_from_slice(&crc.to_le_bytes());
 
-        let result = self.write_buf();
-        if result.is_err() {
+        if let Err(e) = self.file.write_all(&self.buf) {
             // We no longer know what reached the disk, so stop accepting writes.
             self.poisoned = true;
+            return Err(e.into());
         }
-        result
+        self.dirty = true;
+        Ok(())
     }
 
-    fn write_buf(&mut self) -> Result<()> {
-        self.file.write_all(&self.buf)?;
-        if self.sync == SyncPolicy::Always {
-            self.file.sync_data()?;
+    /// Makes every appended record durable (under `SyncPolicy::Always`) with one fsync.
+    pub fn flush(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
         }
+        // Never retry a failed fsync: the OS may have dropped the data already.
+        if self.dirty
+            && self.sync == SyncPolicy::Always
+            && let Err(e) = self.file.sync_data()
+        {
+            self.poisoned = true;
+            return Err(e.into());
+        }
+        self.dirty = false;
         Ok(())
     }
 }

@@ -49,3 +49,37 @@ async fn rejects_bad_input() {
     let err = c.set(b"k", &big).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }
+
+/// 64 clients write at once through a real log with fsync on; group commit batches
+/// them, and every acknowledged write must be readable afterwards.
+#[tokio::test]
+async fn concurrent_durable_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _) =
+        storage::DurableEngine::open(&dir.path().join("wal.log"), storage::SyncPolicy::Always)
+            .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(server::serve(listener, engine, std::future::pending()));
+    let client = Client::connect(format!("http://{addr}")).await.unwrap();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..64 {
+        let mut c = client.clone();
+        tasks.spawn(async move {
+            for j in 0..20 {
+                let key = format!("k{i}-{j}");
+                c.set(key.as_bytes(), key.as_bytes()).await.unwrap();
+            }
+        });
+    }
+    tasks.join_all().await;
+
+    let mut c = client;
+    for i in 0..64 {
+        for j in 0..20 {
+            let key = format!("k{i}-{j}");
+            assert_eq!(c.get(key.as_bytes()).await.unwrap(), Some(key.into_bytes()));
+        }
+    }
+}

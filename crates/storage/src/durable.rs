@@ -41,6 +41,10 @@ impl Engine for DurableEngine {
     fn scan<R: RangeBounds<Vec<u8>>>(&self, range: R) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.memory.scan(range)
     }
+
+    fn flush(&mut self) -> Result<()> {
+        self.wal.flush()
+    }
 }
 
 #[cfg(test)]

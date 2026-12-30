@@ -18,4 +18,7 @@ pub trait Engine {
     fn set(&mut self, key: &[u8], value: Vec<u8>) -> Result<()>;
     fn delete(&mut self, key: &[u8]) -> Result<()>;
     fn scan<R: RangeBounds<Vec<u8>>>(&self, range: R) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
 }

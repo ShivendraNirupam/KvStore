@@ -22,6 +22,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 client.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

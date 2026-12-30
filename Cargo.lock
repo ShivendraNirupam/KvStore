@@ -824,6 +824,7 @@ dependencies = [
  "client",
  "proto",
  "storage",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-stream",
