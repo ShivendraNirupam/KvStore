@@ -2,11 +2,15 @@
 
 mod durable;
 mod error;
+mod lsm;
 mod memory;
+mod memtable;
+pub mod sstable;
 pub mod wal;
 
 pub use durable::DurableEngine;
 pub use error::{Error, Result};
+pub use lsm::LsmEngine;
 pub use memory::MemoryEngine;
 pub use wal::{Recovery, SyncPolicy};
 

@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use storage::{DurableEngine, SyncPolicy};
+use storage::{LsmEngine, SyncPolicy};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -17,6 +17,9 @@ struct Args {
     /// When to force writes to disk
     #[arg(long, value_enum, default_value_t = SyncMode::Always)]
     sync: SyncMode,
+    /// Write the memtable to an SSTable once it holds this many KiB
+    #[arg(long, default_value_t = 1024)]
+    memtable_kib: usize,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -36,18 +39,17 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
 
-    std::fs::create_dir_all(&args.data_dir)?;
-    let path = args.data_dir.join("wal.log");
     let sync = match args.sync {
         SyncMode::Always => SyncPolicy::Always,
         SyncMode::Never => SyncPolicy::Never,
     };
-    let (engine, recovery) = DurableEngine::open(&path, sync)?;
+    let (engine, recovery) = LsmEngine::open(&args.data_dir, sync, args.memtable_kib * 1024)?;
     tracing::info!(
-        path = %path.display(),
-        records = recovery.records,
+        dir = %args.data_dir.display(),
+        sstables = engine.table_count(),
+        wal_records = recovery.records,
         discarded_bytes = recovery.discarded_bytes,
-        "recovered write-ahead log"
+        "opened storage"
     );
 
     let listener = tokio::net::TcpListener::bind(args.addr).await?;

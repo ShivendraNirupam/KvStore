@@ -181,6 +181,19 @@ impl Wal {
         self.dirty = false;
         Ok(())
     }
+
+    /// Empties the log once everything in it is safely stored elsewhere (in an SSTable)
+    pub fn reset(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if let Err(e) = self.file.set_len(0).and_then(|()| self.file.sync_all()) {
+            self.poisoned = true;
+            return Err(e.into());
+        }
+        self.dirty = false;
+        Ok(())
+    }
 }
 
 /// Reads one frame from the start of `data`, returning the record and the frame's size.
