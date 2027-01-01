@@ -1,47 +1,59 @@
 //! SSTables: sorted, immutable files of key-value entries.
 //!
 //! ```text
-//! +---------+---------+-----+---------+-------+--------+
-//! | block 0 | block 1 | ... | block N | index | footer |
-//! +---------+---------+-----+---------+-------+--------+
+//! +---------+-----+---------+--------+-------+--------+
+//! | block 0 | ... | block N | filter | index | footer |
+//! +---------+-----+---------+--------+-------+--------+
 //! ```
 //!
 //! - A block holds entries in key order, then a CRC of those entries. Entry:
 //!   `[key len: u32][value len: u32][key][value]`; value len `u32::MAX` = tombstone.
 //! - The index holds one item per block: `[key len: u32][first key][offset: u64][len: u32]`.
+//! - The filter is a bloom filter over every key (see `bloom`).
 //! - The footer has a fixed size, so a reader finds it at the end of the file:
+//!   `[filter offset: u64][filter len: u32][filter crc: u32]`
 //!   `[index offset: u64][index len: u32][index crc: u32][magic: u64]`.
 //!
-//! A reader keeps only the index in memory and reads one block per lookup.
+//! Version 1 files (magic `KVSSTBL1`) have no filter and a 24-byte footer
+//! `[index offset][index len][index crc][magic]`; they can still be read.
+//!
+//! A reader keeps the index and filter in memory and reads at most one block per lookup.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::ops::Bound;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::bloom;
 use crate::memtable::Entry;
 use crate::{Error, Result};
 
 /// Start a new block once the current one reaches this size.
 const BLOCK_SIZE: usize = 4096;
 const TOMBSTONE: u32 = u32::MAX;
-const FOOTER_LEN: usize = 24;
-const MAGIC: u64 = u64::from_le_bytes(*b"KVSSTBL1");
+const FOOTER_V1_LEN: usize = 24;
+const FOOTER_V2_LEN: usize = 40;
+const MAGIC_V1: u64 = u64::from_le_bytes(*b"KVSSTBL1");
+const MAGIC_V2: u64 = u64::from_le_bytes(*b"KVSSTBL2");
 
 /// Writes `entries` (which must be in strictly increasing key order) to a new file at
-/// `path` and fsyncs it.
+/// `path` and fsyncs it. `bits_per_key` sizes the bloom filter; 0 writes no filter.
 pub fn write<'a>(
     path: &Path,
     entries: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
+    bits_per_key: usize,
 ) -> Result<()> {
     let mut out = BufWriter::new(File::create(path)?);
     let mut index = Vec::new();
     let mut block = Vec::with_capacity(BLOCK_SIZE + 1024);
     let mut first_key: Option<Vec<u8>> = None;
     let mut offset = 0u64;
+    let mut hashes = Vec::new();
 
     for (key, value) in entries {
+        hashes.push(bloom::hash(key));
         if first_key.is_none() {
             first_key = Some(key.to_vec());
         }
@@ -58,11 +70,25 @@ pub fn write<'a>(
         offset += finish_block(&mut out, &mut block, &mut index, first_key.take(), offset)?;
     }
 
+    let filter = if bits_per_key == 0 {
+        Vec::new()
+    } else {
+        bloom::build(&hashes, bits_per_key)
+    };
+    let filter_offset = offset;
+    let index_offset = filter_offset + filter.len() as u64;
+    out.write_all(&filter)?;
     out.write_all(&index)?;
-    out.write_all(&offset.to_le_bytes())?;
-    out.write_all(&(index.len() as u32).to_le_bytes())?;
-    out.write_all(&crc32fast::hash(&index).to_le_bytes())?;
-    out.write_all(&MAGIC.to_le_bytes())?;
+
+    let mut footer = Vec::with_capacity(FOOTER_V2_LEN);
+    footer.extend_from_slice(&filter_offset.to_le_bytes());
+    footer.extend_from_slice(&(filter.len() as u32).to_le_bytes());
+    footer.extend_from_slice(&crc32fast::hash(&filter).to_le_bytes());
+    footer.extend_from_slice(&index_offset.to_le_bytes());
+    footer.extend_from_slice(&(index.len() as u32).to_le_bytes());
+    footer.extend_from_slice(&crc32fast::hash(&index).to_le_bytes());
+    footer.extend_from_slice(&MAGIC_V2.to_le_bytes());
+    out.write_all(&footer)?;
 
     let file = out.into_inner().map_err(|e| e.into_error())?;
     file.sync_all()?;
@@ -98,10 +124,14 @@ struct BlockHandle {
     len: u32,
 }
 
-/// An open SSTable. Only its index lives in memory.
+/// An open SSTable. Its index and filter live in memory.
 pub struct Table {
     file: File,
     index: Vec<BlockHandle>,
+    /// Serialized bloom filter; empty for version 1 files.
+    filter: Vec<u8>,
+    /// Blocks read from disk so far (for measuring).
+    block_reads: AtomicU64,
 }
 
 impl Table {
@@ -109,37 +139,65 @@ impl Table {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let corrupted = |what: &str| Error::Corrupted(format!("{}: {what}", path.display()));
-        if len < FOOTER_LEN as u64 {
+        if len < FOOTER_V1_LEN as u64 {
             return Err(corrupted("too short"));
         }
 
-        let mut footer = [0u8; FOOTER_LEN];
-        file.read_exact_at(&mut footer, len - FOOTER_LEN as u64)?;
-        // The footer has a fixed layout, so these slices always have the right length.
-        let index_offset = u64::from_le_bytes(footer[0..8].try_into().unwrap());
-        let index_len = u32::from_le_bytes(footer[8..12].try_into().unwrap());
-        let index_crc = u32::from_le_bytes(footer[12..16].try_into().unwrap());
-        if u64::from_le_bytes(footer[16..24].try_into().unwrap()) != MAGIC {
-            return Err(corrupted("bad magic number"));
-        }
+        // The last 8 bytes are the magic number, which says which format follows.
+        let mut magic = [0u8; 8];
+        file.read_exact_at(&mut magic, len - 8)?;
+        let footer_len = match u64::from_le_bytes(magic) {
+            MAGIC_V1 => FOOTER_V1_LEN,
+            MAGIC_V2 if len >= FOOTER_V2_LEN as u64 => FOOTER_V2_LEN,
+            _ => return Err(corrupted("bad magic number")),
+        };
+        let mut footer = vec![0u8; footer_len];
+        file.read_exact_at(&mut footer, len - footer_len as u64)?;
 
-        let mut raw = vec![0u8; index_len as usize];
-        file.read_exact_at(&mut raw, index_offset)?;
-        if crc32fast::hash(&raw) != index_crc {
-            return Err(corrupted("index checksum mismatch"));
-        }
+        // A section is (offset: u64, len: u32, crc: u32). V2 has the filter section
+        // first, then the index section; v1 has only the index.
+        let section = |at: usize| -> Result<Vec<u8>> {
+            // Fixed footer layout, so these slices always have the right length.
+            let offset = u64::from_le_bytes(footer[at..at + 8].try_into().unwrap());
+            let size = u32::from_le_bytes(footer[at + 8..at + 12].try_into().unwrap());
+            let crc = u32::from_le_bytes(footer[at + 12..at + 16].try_into().unwrap());
+            let mut raw = vec![0u8; size as usize];
+            file.read_exact_at(&mut raw, offset)?;
+            if crc32fast::hash(&raw) != crc {
+                return Err(corrupted("section checksum mismatch"));
+            }
+            Ok(raw)
+        };
+        let (filter, raw_index) = if footer_len == FOOTER_V2_LEN {
+            (section(0)?, section(16)?)
+        } else {
+            (Vec::new(), section(0)?)
+        };
 
         let mut index = Vec::new();
-        let mut rest = raw.as_slice();
+        let mut rest = raw_index.as_slice();
         while !rest.is_empty() {
             let handle = parse_handle(&mut rest).ok_or_else(|| corrupted("malformed index"))?;
             index.push(handle);
         }
-        Ok(Self { file, index })
+        Ok(Self {
+            file,
+            index,
+            filter,
+            block_reads: AtomicU64::new(0),
+        })
+    }
+
+    /// Number of blocks read from disk since the table was opened.
+    pub fn block_reads(&self) -> u64 {
+        self.block_reads.load(Ordering::Relaxed)
     }
 
     /// Like `Memtable::get`: `None` = not in this table, `Some(None)` = deleted here.
     pub fn get(&self, key: &[u8]) -> Result<Option<Entry>> {
+        if !self.filter.is_empty() && !bloom::may_contain(&self.filter, bloom::hash(key)) {
+            return Ok(None); // definitely not here: no disk read needed
+        }
         // The last block whose first key is <= `key` is the only one that can hold it.
         let i = self
             .index
@@ -194,6 +252,7 @@ impl Table {
 
     /// Reads block `i` and checks its CRC; returns the entries without the CRC.
     fn read_block(&self, i: usize) -> Result<Vec<u8>> {
+        self.block_reads.fetch_add(1, Ordering::Relaxed);
         let handle = &self.index[i];
         let mut buf = vec![0u8; handle.len as usize];
         self.file.read_exact_at(&mut buf, handle.offset)?;
@@ -294,6 +353,7 @@ mod tests {
             keys.iter()
                 .enumerate()
                 .map(|(i, k)| (k.as_slice(), (i % 10 != 0).then_some(k.as_slice()))),
+            10,
         )
         .unwrap();
         path
@@ -336,6 +396,46 @@ mod tests {
             .unwrap();
         let expected: Vec<Vec<u8>> = (501..550).map(|i| key(i * 2)).collect();
         assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn the_filter_skips_most_missing_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = Table::open(&sample(dir.path())).unwrap();
+        for i in 0..1000 {
+            assert_eq!(table.get(&key(i * 2 + 1)).unwrap(), None);
+        }
+        // Without a filter this would be 1,000 block reads; with ~1% false positives, ~10.
+        assert!(
+            table.block_reads() < 50,
+            "{} block reads",
+            table.block_reads()
+        );
+    }
+
+    #[test]
+    fn still_reads_version_1_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.sst");
+        let keys: Vec<Vec<u8>> = (0..100).map(key).collect();
+        write(
+            &path,
+            keys.iter().map(|k| (k.as_slice(), Some(k.as_slice()))),
+            0,
+        )
+        .unwrap();
+
+        // Rewrite the v2 footer as a v1 footer: [index offset][index len][index crc][magic].
+        let mut bytes = fs::read(&path).unwrap();
+        let footer = bytes.split_off(bytes.len() - FOOTER_V2_LEN);
+        bytes.extend_from_slice(&footer[16..32]);
+        bytes.extend_from_slice(&MAGIC_V1.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+
+        let table = Table::open(&path).unwrap();
+        assert!(table.filter.is_empty());
+        assert_eq!(table.get(&key(42)).unwrap(), Some(Some(key(42))));
+        assert_eq!(table.get(b"nope").unwrap(), None);
     }
 
     #[test]

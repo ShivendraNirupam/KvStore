@@ -14,6 +14,12 @@ use crate::sstable::{self, Table};
 use crate::wal::{Record, Recovery, SyncPolicy, Wal};
 use crate::{Engine, Result};
 
+/// Bloom filter size for new SSTables: about 1% false positives.
+const BLOOM_BITS_PER_KEY: usize = 10;
+/// Also flush once the WAL is this many times the memtable limit. Overwrites of the
+/// same keys grow the WAL but not the memtable, so the memtable limit alone is not enough.
+const WAL_LIMIT_FACTOR: u64 = 4;
+
 pub struct LsmEngine {
     dir: PathBuf,
     wal: Wal,
@@ -101,7 +107,7 @@ impl LsmEngine {
             .memtable
             .iter()
             .map(|(k, v)| (k.as_slice(), v.as_deref()));
-        sstable::write(&tmp_path, entries)?;
+        sstable::write(&tmp_path, entries, BLOOM_BITS_PER_KEY)?;
         fs::rename(&tmp_path, &final_path)?;
         fs::File::open(&self.dir)?.sync_all()?;
 
@@ -165,10 +171,12 @@ impl Engine for LsmEngine {
             .collect())
     }
 
-    /// Makes the batch durable, then turns the memtable into an SSTable if it is full.
+    /// Makes the batch durable, then turns the memtable into an SSTable if it is full
+    /// (or if the WAL has grown too long).
     fn flush(&mut self) -> Result<()> {
         self.wal.flush()?;
-        if self.memtable.size() >= self.memtable_limit {
+        let wal_limit = self.memtable_limit as u64 * WAL_LIMIT_FACTOR;
+        if self.memtable.size() >= self.memtable_limit || self.wal.size() >= wal_limit {
             self.flush_memtable()?;
         }
         Ok(())
@@ -231,6 +239,23 @@ mod tests {
         }
         let scanned = e.scan(key(100)..key(200)).unwrap();
         assert_eq!(scanned.len(), (100..200).filter(|i| i % 3 != 0).count());
+    }
+
+    #[test]
+    fn overwrites_flush_once_the_wal_is_too_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = open(dir.path(), 1024);
+        // One key overwritten again and again: the memtable stays tiny, the WAL grows.
+        for i in 0..1000u32 {
+            e.set(b"k", i.to_le_bytes().to_vec()).unwrap();
+            e.flush().unwrap();
+        }
+        assert!(
+            e.table_count() >= 1,
+            "the WAL limit should have forced a flush"
+        );
+        assert!(e.wal.size() < 4 * 1024);
+        assert_eq!(e.get(b"k").unwrap(), Some(999u32.to_le_bytes().to_vec()));
     }
 
     #[test]

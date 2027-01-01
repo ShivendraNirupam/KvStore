@@ -1,5 +1,6 @@
 //! Storage engines for the key-value store.
 
+pub mod bloom;
 mod durable;
 mod error;
 mod lsm;

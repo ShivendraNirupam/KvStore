@@ -85,6 +85,7 @@ pub struct Wal {
     buf: Vec<u8>,
     poisoned: bool,
     dirty: bool,
+    size: u64,
 }
 
 impl Wal {
@@ -137,6 +138,7 @@ impl Wal {
                 buf: Vec::new(),
                 poisoned: false,
                 dirty: false,
+                size: pos as u64,
             },
             recovery,
         ))
@@ -162,6 +164,7 @@ impl Wal {
             return Err(e.into());
         }
         self.dirty = true;
+        self.size += self.buf.len() as u64;
         Ok(())
     }
 
@@ -192,7 +195,13 @@ impl Wal {
             return Err(e.into());
         }
         self.dirty = false;
+        self.size = 0;
         Ok(())
+    }
+
+    /// Current size of the log file in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
     }
 }
 
