@@ -38,8 +38,12 @@ impl Engine for DurableEngine {
         self.memory.delete(key)
     }
 
-    fn scan<R: RangeBounds<Vec<u8>>>(&self, range: R) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.memory.scan(range)
+    fn scan<R: RangeBounds<Vec<u8>>>(
+        &self,
+        range: R,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.memory.scan(range, limit)
     }
 
     fn flush(&mut self) -> Result<()> {

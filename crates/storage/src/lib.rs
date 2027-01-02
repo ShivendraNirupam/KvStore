@@ -4,8 +4,10 @@ pub mod bloom;
 mod durable;
 mod error;
 mod lsm;
+mod manifest;
 mod memory;
 mod memtable;
+mod merge;
 pub mod sstable;
 pub mod wal;
 
@@ -22,7 +24,12 @@ pub trait Engine {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
     fn set(&mut self, key: &[u8], value: Vec<u8>) -> Result<()>;
     fn delete(&mut self, key: &[u8]) -> Result<()>;
-    fn scan<R: RangeBounds<Vec<u8>>>(&self, range: R) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+    /// The first `limit` pairs in `range`, in key order.
+    fn scan<R: RangeBounds<Vec<u8>>>(
+        &self,
+        range: R,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }

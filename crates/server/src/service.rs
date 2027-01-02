@@ -82,6 +82,9 @@ impl Kv for KvService {
             0 => DEFAULT_SCAN_LIMIT,
             n => n.min(MAX_SCAN_LIMIT),
         } as usize;
+        if !end.is_empty() && end < start {
+            return Err(Status::invalid_argument("start must not be after end"));
+        }
         let end = (!end.is_empty()).then_some(end);
         let pairs = self
             .store

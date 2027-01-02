@@ -109,11 +109,7 @@ fn execute<E: Engine>(engine: &mut E, cmd: Command) -> Pending {
                 Bound::Included(start),
                 end.map_or(Bound::Unbounded, Bound::Excluded),
             );
-            let result = engine.scan(range).map(|mut pairs| {
-                pairs.truncate(limit);
-                pairs
-            });
-            hold(reply, result)
+            hold(reply, engine.scan(range, limit))
         }
     }
 }

@@ -30,10 +30,15 @@ impl Engine for MemoryEngine {
         Ok(())
     }
 
-    fn scan<R: RangeBounds<Vec<u8>>>(&self, range: R) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    fn scan<R: RangeBounds<Vec<u8>>>(
+        &self,
+        range: R,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         Ok(self
             .data
             .range(range)
+            .take(limit)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect())
     }
@@ -67,7 +72,7 @@ mod tests {
             e.set(k, k.to_vec())?;
         }
         let keys: Vec<Vec<u8>> = e
-            .scan(b"b".to_vec()..b"d".to_vec())?
+            .scan(b"b".to_vec()..b"d".to_vec(), 10)?
             .into_iter()
             .map(|(k, _)| k)
             .collect();

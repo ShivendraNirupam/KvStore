@@ -83,3 +83,12 @@ async fn concurrent_durable_writes() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_backwards_scan_is_rejected_and_harmless() {
+    let mut c = start().await;
+    c.set(b"k", b"v").await.unwrap();
+    let err = c.scan(b"z", Some(b"a".as_slice()), 0).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert_eq!(c.get(b"k").await.unwrap(), Some(b"v".to_vec())); // still serving
+}

@@ -885,6 +885,7 @@ dependencies = [
  "crc32fast",
  "tempfile",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

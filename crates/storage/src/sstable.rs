@@ -45,77 +45,108 @@ pub fn write<'a>(
     entries: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
     bits_per_key: usize,
 ) -> Result<()> {
-    let mut out = BufWriter::new(File::create(path)?);
-    let mut index = Vec::new();
-    let mut block = Vec::with_capacity(BLOCK_SIZE + 1024);
-    let mut first_key: Option<Vec<u8>> = None;
-    let mut offset = 0u64;
-    let mut hashes = Vec::new();
-
+    let mut writer = TableWriter::create(path)?;
     for (key, value) in entries {
-        hashes.push(bloom::hash(key));
-        if first_key.is_none() {
-            first_key = Some(key.to_vec());
-        }
-        block.extend_from_slice(&(key.len() as u32).to_le_bytes());
-        block.extend_from_slice(&value.map_or(TOMBSTONE, |v| v.len() as u32).to_le_bytes());
-        block.extend_from_slice(key);
-        block.extend_from_slice(value.unwrap_or_default());
-
-        if block.len() >= BLOCK_SIZE {
-            offset += finish_block(&mut out, &mut block, &mut index, first_key.take(), offset)?;
-        }
+        writer.add(key, value)?;
     }
-    if !block.is_empty() {
-        offset += finish_block(&mut out, &mut block, &mut index, first_key.take(), offset)?;
-    }
-
-    let filter = if bits_per_key == 0 {
-        Vec::new()
-    } else {
-        bloom::build(&hashes, bits_per_key)
-    };
-    let filter_offset = offset;
-    let index_offset = filter_offset + filter.len() as u64;
-    out.write_all(&filter)?;
-    out.write_all(&index)?;
-
-    let mut footer = Vec::with_capacity(FOOTER_V2_LEN);
-    footer.extend_from_slice(&filter_offset.to_le_bytes());
-    footer.extend_from_slice(&(filter.len() as u32).to_le_bytes());
-    footer.extend_from_slice(&crc32fast::hash(&filter).to_le_bytes());
-    footer.extend_from_slice(&index_offset.to_le_bytes());
-    footer.extend_from_slice(&(index.len() as u32).to_le_bytes());
-    footer.extend_from_slice(&crc32fast::hash(&index).to_le_bytes());
-    footer.extend_from_slice(&MAGIC_V2.to_le_bytes());
-    out.write_all(&footer)?;
-
-    let file = out.into_inner().map_err(|e| e.into_error())?;
-    file.sync_all()?;
-    Ok(())
+    writer.finish(bits_per_key)
 }
 
-/// Writes `block` plus its CRC, records it in `index`, and returns the bytes written.
-fn finish_block(
-    out: &mut impl Write,
-    block: &mut Vec<u8>,
-    index: &mut Vec<u8>,
-    first_key: Option<Vec<u8>>,
+/// Builds an SSTable one entry at a time, holding only the current block in memory (plus
+/// the index and one hash per key).
+pub struct TableWriter {
+    out: BufWriter<File>,
     offset: u64,
-) -> Result<u64> {
-    let crc = crc32fast::hash(block);
-    block.extend_from_slice(&crc.to_le_bytes());
-    out.write_all(block)?;
+    block: Vec<u8>,
+    /// First key of the current block.
+    first_key: Vec<u8>,
+    index: Vec<u8>,
+    hashes: Vec<u64>,
+}
 
-    let first_key = first_key.unwrap_or_default();
-    index.extend_from_slice(&(first_key.len() as u32).to_le_bytes());
-    index.extend_from_slice(&first_key);
-    index.extend_from_slice(&offset.to_le_bytes());
-    index.extend_from_slice(&(block.len() as u32).to_le_bytes());
+impl TableWriter {
+    pub fn create(path: &Path) -> Result<Self> {
+        Ok(Self {
+            out: BufWriter::new(File::create(path)?),
+            offset: 0,
+            block: Vec::with_capacity(BLOCK_SIZE + 1024),
+            first_key: Vec::new(),
+            index: Vec::new(),
+            hashes: Vec::new(),
+        })
+    }
 
-    let written = block.len() as u64;
-    block.clear();
-    Ok(written)
+    /// Adds one entry. Keys must arrive in strictly increasing order.
+    pub fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        if self.block.is_empty() {
+            self.first_key = key.to_vec();
+        }
+        self.hashes.push(bloom::hash(key));
+        let value_len = value.map_or(TOMBSTONE, |v| v.len() as u32);
+        self.block
+            .extend_from_slice(&(key.len() as u32).to_le_bytes());
+        self.block.extend_from_slice(&value_len.to_le_bytes());
+        self.block.extend_from_slice(key);
+        self.block.extend_from_slice(value.unwrap_or_default());
+
+        if self.block.len() >= BLOCK_SIZE {
+            self.finish_block()?;
+        }
+        Ok(())
+    }
+
+    /// Number of entries added so far.
+    pub fn entries(&self) -> usize {
+        self.hashes.len()
+    }
+
+    /// Writes the current block plus its CRC and records it in the index.
+    fn finish_block(&mut self) -> Result<()> {
+        let crc = crc32fast::hash(&self.block);
+        self.block.extend_from_slice(&crc.to_le_bytes());
+        self.out.write_all(&self.block)?;
+
+        let len = self.block.len() as u32;
+        self.index
+            .extend_from_slice(&(self.first_key.len() as u32).to_le_bytes());
+        self.index.extend_from_slice(&self.first_key);
+        self.index.extend_from_slice(&self.offset.to_le_bytes());
+        self.index.extend_from_slice(&len.to_le_bytes());
+
+        self.offset += u64::from(len);
+        self.block.clear();
+        Ok(())
+    }
+
+    /// Writes the last block, the filter, the index and the footer, then fsyncs the file.
+    pub fn finish(mut self, bits_per_key: usize) -> Result<()> {
+        if !self.block.is_empty() {
+            self.finish_block()?;
+        }
+        let filter = if bits_per_key == 0 {
+            Vec::new()
+        } else {
+            bloom::build(&self.hashes, bits_per_key)
+        };
+        let filter_offset = self.offset;
+        let index_offset = filter_offset + filter.len() as u64;
+        self.out.write_all(&filter)?;
+        self.out.write_all(&self.index)?;
+
+        let mut footer = Vec::with_capacity(FOOTER_V2_LEN);
+        footer.extend_from_slice(&filter_offset.to_le_bytes());
+        footer.extend_from_slice(&(filter.len() as u32).to_le_bytes());
+        footer.extend_from_slice(&crc32fast::hash(&filter).to_le_bytes());
+        footer.extend_from_slice(&index_offset.to_le_bytes());
+        footer.extend_from_slice(&(self.index.len() as u32).to_le_bytes());
+        footer.extend_from_slice(&crc32fast::hash(&self.index).to_le_bytes());
+        footer.extend_from_slice(&MAGIC_V2.to_le_bytes());
+        self.out.write_all(&footer)?;
+
+        let file = self.out.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        Ok(())
+    }
 }
 
 struct BlockHandle {
@@ -127,6 +158,7 @@ struct BlockHandle {
 /// An open SSTable. Its index and filter live in memory.
 pub struct Table {
     file: File,
+    size: u64,
     index: Vec<BlockHandle>,
     /// Serialized bloom filter; empty for version 1 files.
     filter: Vec<u8>,
@@ -182,10 +214,16 @@ impl Table {
         }
         Ok(Self {
             file,
+            size: len,
             index,
             filter,
             block_reads: AtomicU64::new(0),
         })
+    }
+
+    /// Size of the file in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
     }
 
     /// Number of blocks read from disk since the table was opened.
@@ -218,36 +256,26 @@ impl Table {
         Ok(None)
     }
 
-    /// Every entry (tombstones included) with a key between `start` and `end`, calling
-    /// `visit` for each one in key order.
-    pub fn scan(
-        &self,
-        start: &Bound<Vec<u8>>,
-        end: &Bound<Vec<u8>>,
-        mut visit: impl FnMut(&[u8], Option<&[u8]>),
-    ) -> Result<()> {
+    /// The entries (tombstones included) with keys between `start` and `end`, in order.
+    /// Blocks are read one at a time, only when the iterator reaches them.
+    pub fn iter(&self, start: Bound<Vec<u8>>, end: Bound<Vec<u8>>) -> TableIter<'_> {
         // Begin at the block that could hold the start key.
-        let first = match start {
+        let next_block = match &start {
             Bound::Unbounded => 0,
             Bound::Included(s) | Bound::Excluded(s) => self
                 .index
                 .partition_point(|b| b.first_key <= *s)
                 .saturating_sub(1),
         };
-        for i in first..self.index.len() {
-            let block = self.read_block(i)?;
-            for item in Entries(&block) {
-                let (k, v) = item?;
-                if !after_start(k, start) {
-                    continue;
-                }
-                if !before_end(k, end) {
-                    return Ok(());
-                }
-                visit(k, v);
-            }
+        TableIter {
+            table: self,
+            start,
+            end,
+            next_block,
+            block: Vec::new(),
+            pos: 0,
+            done: false,
         }
-        Ok(())
     }
 
     /// Reads block `i` and checks its CRC; returns the entries without the CRC.
@@ -266,6 +294,60 @@ impl Table {
         }
         buf.truncate(crc_at);
         Ok(buf)
+    }
+}
+
+/// See `Table::iter`.
+pub struct TableIter<'a> {
+    table: &'a Table,
+    start: Bound<Vec<u8>>,
+    end: Bound<Vec<u8>>,
+    next_block: usize,
+    /// The current block, and how far into it we have read.
+    block: Vec<u8>,
+    pos: usize,
+    done: bool,
+}
+
+impl TableIter<'_> {
+    /// The next entry in the range, or `None` at the end.
+    fn advance(&mut self) -> Result<Option<(Vec<u8>, Entry)>> {
+        loop {
+            if self.pos == self.block.len() {
+                if self.next_block == self.table.index.len() {
+                    return Ok(None);
+                }
+                self.block = self.table.read_block(self.next_block)?;
+                self.pos = 0;
+                self.next_block += 1;
+            }
+            let mut entries = Entries(&self.block[self.pos..]);
+            let Some(item) = entries.next() else {
+                continue; // an empty block: go on to the next one
+            };
+            let (key, value) = item?;
+            self.pos = self.block.len() - entries.0.len();
+
+            if !before_end(key, &self.end) {
+                return Ok(None);
+            }
+            if after_start(key, &self.start) {
+                return Ok(Some((key.to_vec(), value.map(<[u8]>::to_vec))));
+            }
+        }
+    }
+}
+
+impl Iterator for TableIter<'_> {
+    type Item = Result<(Vec<u8>, Entry)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let item = self.advance().transpose();
+        self.done = !matches!(item, Some(Ok(_))); // stop at the end or after an error
+        item
     }
 }
 
@@ -386,14 +468,10 @@ mod tests {
     fn scans_a_range_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let table = Table::open(&sample(dir.path())).unwrap();
-        let mut seen = Vec::new();
-        table
-            .scan(
-                &Bound::Included(key(1001)),
-                &Bound::Excluded(key(1100)),
-                |k, _| seen.push(k.to_vec()),
-            )
-            .unwrap();
+        let seen: Vec<Vec<u8>> = table
+            .iter(Bound::Included(key(1001)), Bound::Excluded(key(1100)))
+            .map(|item| item.unwrap().0)
+            .collect();
         let expected: Vec<Vec<u8>> = (501..550).map(|i| key(i * 2)).collect();
         assert_eq!(seen, expected);
     }
